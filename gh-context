@@ -59,13 +59,16 @@ get_current_context() {
 }
 
 get_context_source() {
-  local account_local account_global
+  local account_local account_global account_any
   account_local=$(git config --local --get github.account 2>/dev/null || true)
   account_global=$(git config --global --get github.account 2>/dev/null || true)
+  account_any=$(git config --get github.account 2>/dev/null || true)
 
   if [[ -n "$account_local" ]]; then
     echo "local"
   elif [[ -n "$account_global" ]]; then
+    echo "global"
+  elif [[ -n "$account_any" ]]; then
     echo "global"
   else
     echo ""
