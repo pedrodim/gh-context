@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="0.1.0"
+WRAPPER_SCRIPT_NAME="gh-context-wrapper"
+
+# Find the directory where this script lives
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+WRAPPER_PATH="$SCRIPT_DIR/$WRAPPER_SCRIPT_NAME"
+
+# --- Helpers ---
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+real_gh() {
+  local gh_path
+  gh_path=$(find_real_gh)
+  "$gh_path" "$@"
+}
+
+find_real_gh() {
+  # Find the real gh binary, skipping our wrapper function/alias
+  local candidates
+  candidates=$(which -a gh 2>/dev/null || true)
+  for candidate in $candidates; do
+    # Resolve symlinks
+    local resolved
+    resolved=$(readlink -f "$candidate" 2>/dev/null || realpath "$candidate" 2>/dev/null || echo "$candidate")
+    # Skip if it points to our wrapper
+    if [[ "$resolved" != *"$WRAPPER_SCRIPT_NAME"* ]]; then
+      echo "$resolved"
+      return 0
+    fi
+  done
+  # Fallback: common install locations
+  for path in /usr/local/bin/gh /opt/homebrew/bin/gh /usr/bin/gh; do
+    if [[ -x "$path" ]]; then
+      echo "$path"
+      return 0
+    fi
+  done
+  die "could not find the real gh binary"
+}
+
+get_current_context() {
+  local account host
+  account=$(git config --get github.account 2>/dev/null || true)
+  host=$(git config --get github.host 2>/dev/null || true)
+  host="${host:-github.com}"
+
+  if [[ -z "$account" ]]; then
+    echo ""
+    return
+  fi
+  echo "$account@$host"
+}
+
+get_context_source() {
+  local account_local account_global
+  account_local=$(git config --local --get github.account 2>/dev/null || true)
+  account_global=$(git config --global --get github.account 2>/dev/null || true)
+
+  if [[ -n "$account_local" ]]; then
+    echo "local"
+  elif [[ -n "$account_global" ]]; then
+    echo "global"
+  else
+    echo ""
+  fi
+}
+
+detect_shell_rc() {
+  local shell_name
+  shell_name=$(basename "${SHELL:-/bin/bash}")
+  case "$shell_name" in
+    zsh)  echo "${ZDOTDIR:-$HOME}/.zshrc" ;;
+    bash)
+      if [[ -f "$HOME/.bash_profile" ]]; then
+        echo "$HOME/.bash_profile"
+      else
+        echo "$HOME/.bashrc"
+      fi
+      ;;
+    *)    echo "$HOME/.profile" ;;
+  esac
+}
+
+ALIAS_MARKER_START="# >>> gh-context wrapper >>>"
+ALIAS_MARKER_END="# <<< gh-context wrapper <<<"
+
+generate_alias_block() {
+  cat <<EOF
+$ALIAS_MARKER_START
+gh() { "$WRAPPER_PATH" "\$@"; }
+$ALIAS_MARKER_END
+EOF
+}
+
+# --- Commands ---
+
+cmd_show() {
+  local context source
+  context=$(get_current_context)
+  source=$(get_context_source)
+
+  if [[ -z "$context" ]]; then
+    echo "no context set"
+    return
+  fi
+
+  local account host
+  account="${context%@*}"
+  host="${context#*@}"
+  echo "$account @ $host (from $source git config)"
+}
+
+cmd_list() {
+  local current_context
+  current_context=$(get_current_context)
+  local current_source
+  current_source=$(get_context_source)
+
+  local status_output
+  status_output=$(real_gh auth status 2>&1) || true
+
+  local current_host=""
+  local entries=()
+
+  while IFS= read -r line; do
+    # Host line (not indented)
+    if [[ "$line" =~ ^[a-zA-Z] ]]; then
+      current_host=$(echo "$line" | tr -d '[:space:]')
+      continue
+    fi
+    # Account line
+    if [[ "$line" =~ "Logged in to".*"account"[[:space:]]+([-a-zA-Z0-9_.]+) ]]; then
+      local user="${BASH_REMATCH[1]}"
+      local entry="${user}@${current_host}"
+      entries+=("$entry")
+    fi
+  done <<< "$status_output"
+
+  if [[ ${#entries[@]} -eq 0 ]]; then
+    echo "no authenticated accounts found"
+    return
+  fi
+
+  for entry in "${entries[@]}"; do
+    local account="${entry%@*}"
+    local host="${entry#*@}"
+    if [[ "$entry" == "$current_context" ]]; then
+      echo "* $account @ $host (active, $current_source)"
+    else
+      echo "  $account @ $host"
+    fi
+  done
+}
+
+cmd_set() {
+  local account=""
+  local host=""
+  local scope="--local"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --host)
+        [[ $# -lt 2 ]] && die "missing value for --host"
+        host="$2"
+        shift 2
+        ;;
+      --global)
+        scope="--global"
+        shift
+        ;;
+      --local)
+        scope="--local"
+        shift
+        ;;
+      -*)
+        die "unknown flag: $1"
+        ;;
+      *)
+        [[ -n "$account" ]] && die "unexpected argument: $1"
+        account="$1"
+        shift
+        ;;
+    esac
+  done
+
+  [[ -z "$account" ]] && die "usage: gh context set <account> [--host <host>] [--global]"
+
+  if [[ "$scope" == "--local" ]] && ! git rev-parse --git-dir &>/dev/null; then
+    die "not in a git repository. Use --global to set globally."
+  fi
+
+  # Verify the account is authenticated
+  local token
+  token=$(real_gh auth token --user "$account" ${host:+--hostname "$host"} 2>/dev/null || true)
+  if [[ -z "$token" ]]; then
+    die "account \"$account\" is not authenticated${host:+ on $host}. Run \"gh auth login\" first."
+  fi
+
+  git config "$scope" github.account "$account"
+  if [[ -n "$host" ]]; then
+    git config "$scope" github.host "$host"
+  fi
+
+  local scope_label="local"
+  [[ "$scope" == "--global" ]] && scope_label="global"
+  echo "set context to $account${host:+ @ $host} ($scope_label)"
+}
+
+cmd_set_alias() {
+  local rc_file
+  rc_file=$(detect_shell_rc)
+
+  if [[ ! -f "$WRAPPER_PATH" ]]; then
+    die "wrapper script not found at $WRAPPER_PATH"
+  fi
+
+  if grep -qF "$ALIAS_MARKER_START" "$rc_file" 2>/dev/null; then
+    echo "alias already exists in $rc_file"
+    return
+  fi
+
+  echo "" >> "$rc_file"
+  generate_alias_block >> "$rc_file"
+  echo "added gh wrapper function to $rc_file"
+  echo "restart your shell or run: source $rc_file"
+}
+
+cmd_remove_alias() {
+  local rc_file
+  rc_file=$(detect_shell_rc)
+
+  if ! grep -qF "$ALIAS_MARKER_START" "$rc_file" 2>/dev/null; then
+    echo "no alias found in $rc_file"
+    return
+  fi
+
+  # Remove the alias block (including markers and the blank line before it)
+  local tmp_file
+  tmp_file=$(mktemp)
+  sed "/$ALIAS_MARKER_START/,/$ALIAS_MARKER_END/d" "$rc_file" > "$tmp_file"
+  mv "$tmp_file" "$rc_file"
+  echo "removed gh wrapper function from $rc_file"
+  echo "restart your shell or run: source $rc_file"
+}
+
+cmd_which() {
+  find_real_gh
+}
+
+cmd_version() {
+  echo "gh-context $VERSION"
+}
+
+cmd_help() {
+  cat <<EOF
+gh-context - automatic GitHub account switching via git config
+
+Usage:
+  gh context              Show current context
+  gh context list         List all authenticated accounts
+  gh context set          Set context for current repo/globally
+  gh context set-alias    Add gh wrapper function to your shell RC file
+  gh context remove-alias Remove gh wrapper function from your shell RC file
+  gh context which        Print the path to the real gh binary
+  gh context version      Print version
+  gh context help         Show this help
+
+Set usage:
+  gh context set <account> [--host <host>] [--global]
+
+Examples:
+  gh context set pedrodim                Set local context
+  gh context set work-user --global      Set global context
+  gh context set user --host ghes.co     Set context with custom host
+
+Wrapper bypass:
+  gh --no-context <command>              Skip context switching for one call
+  GH_CONTEXT_SKIP=1 gh <command>         Skip via environment variable
+EOF
+}
+
+# --- Main ---
+
+case "${1:-}" in
+  list)         cmd_list ;;
+  set)          shift; cmd_set "$@" ;;
+  set-alias)    cmd_set_alias ;;
+  remove-alias) cmd_remove_alias ;;
+  which)        cmd_which ;;
+  version)      cmd_version ;;
+  help|--help|-h) cmd_help ;;
+  "")           cmd_show ;;
+  *)            die "unknown command: $1. Run 'gh context help' for usage." ;;
+esac

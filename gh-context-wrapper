@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# gh-context wrapper — sits in front of the real gh binary.
+# Reads git config github.account to auto-set GH_TOKEN per invocation.
+
+WRAPPER_SCRIPT_NAME="gh-context-wrapper"
+
+# --- Find the real gh binary ---
+
+find_real_gh() {
+  local candidates
+  candidates=$(which -a gh 2>/dev/null || true)
+  for candidate in $candidates; do
+    local resolved
+    resolved=$(readlink -f "$candidate" 2>/dev/null || realpath "$candidate" 2>/dev/null || echo "$candidate")
+    if [[ "$resolved" != *"$WRAPPER_SCRIPT_NAME"* ]]; then
+      echo "$resolved"
+      return 0
+    fi
+  done
+  for path in /usr/local/bin/gh /opt/homebrew/bin/gh /usr/bin/gh; do
+    if [[ -x "$path" ]]; then
+      echo "$path"
+      return 0
+    fi
+  done
+  echo "error: gh-context-wrapper: could not find the real gh binary" >&2
+  exit 1
+}
+
+REAL_GH=$(find_real_gh)
+
+# --- Check for bypass ---
+
+# Env var bypass
+if [[ "${GH_CONTEXT_SKIP:-}" == "1" ]]; then
+  exec "$REAL_GH" "$@"
+fi
+
+# Flag bypass: strip --no-context and passthrough
+args=()
+skip_context=false
+for arg in "$@"; do
+  if [[ "$arg" == "--no-context" ]]; then
+    skip_context=true
+  else
+    args+=("$arg")
+  fi
+done
+
+if [[ "$skip_context" == true ]]; then
+  exec "$REAL_GH" "${args[@]}"
+fi
+
+# --- Intercept `gh context` subcommand ---
+# Forward to the extension script directly
+if [[ "${1:-}" == "context" ]]; then
+  exec "$REAL_GH" "$@"
+fi
+
+# --- Resolve context from git config ---
+
+account=$(git config --get github.account 2>/dev/null || true)
+
+# No context set — passthrough
+if [[ -z "$account" ]]; then
+  exec "$REAL_GH" "$@"
+fi
+
+host=$(git config --get github.host 2>/dev/null || true)
+host="${host:-github.com}"
+
+# Resolve the token for this account
+token=$("$REAL_GH" auth token --user "$account" --hostname "$host" 2>/dev/null || true)
+
+if [[ -z "$token" ]]; then
+  echo "error: gh-context: account \"$account\" is not authenticated on $host." >&2
+  echo "  Run \"gh --no-context auth login\" or fix \"git config github.account\"." >&2
+  exit 1
+fi
+
+# Run the real gh with the resolved token
+export GH_TOKEN="$token"
+exec "$REAL_GH" "$@"
